@@ -1,0 +1,25 @@
+name: Factory job
+description: Ask the agent software factory to build or change an app.
+title: "Job: "
+labels: ["factory:job"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only the repository owner's jobs are acted on. This repository is public: don't include secrets or private data.
+  - type: textarea
+    id: what
+    attributes:
+      label: What should be built or changed?
+      description: Describe the outcome, not the code. Name the app folder if it exists (apps/NAME).
+    validations:
+      required: true
+  - type: textarea
+    id: who
+    attributes:
+      label: Who is it for and how will they use it?
+  - type: textarea
+    id: musts
+    attributes:
+      label: Must-haves and must-nots
+      description: Hard requirements, data to store, anything to avoid.

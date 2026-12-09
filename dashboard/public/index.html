@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Factory dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><b>Factory</b> <span id="repo" class="muted"></span></div>
+    <div class="who" id="who" hidden>
+      <span id="login"></span>
+      <button type="button" id="logout" class="ghost">Sign out</button>
+    </div>
+  </header>
+
+  <main id="signed-out" class="center" hidden>
+    <section class="card narrow">
+      <h1>Agent software factory</h1>
+      <p>Describe software, approve the plan, review the code, ship it. Only the repository owner can sign in.</p>
+      <a class="button" href="/auth/login">Sign in with GitHub</a>
+      <p id="config-msg" class="error" hidden></p>
+    </section>
+  </main>
+
+  <main id="app" class="layout" hidden>
+    <aside class="jobs">
+      <div class="jobs-head">
+        <h2>Jobs</h2>
+        <a class="button small" href="#new">New job</a>
+      </div>
+      <ol id="job-list" class="job-list"></ol>
+      <p id="jobs-empty" class="muted" hidden>No jobs yet. Start one with “New job”.</p>
+    </aside>
+
+    <section class="detail" aria-live="polite">
+      <div id="view-empty" class="placeholder">
+        <h2>Pick a job, or start a new one</h2>
+        <p class="muted">Every job passes four approvals: the plan, the preview, the merge and the production deploy.</p>
+      </div>
+
+      <form id="view-new" class="card" hidden novalidate>
+        <h2>New job</h2>
+        <p class="muted">This repository is public. Don't include secrets or private data.</p>
+        <label for="f-title">Short title</label>
+        <input id="f-title" name="title" maxlength="120" required placeholder="Habit tracker with streaks">
+        <label for="f-what">What should be built or changed?</label>
+        <textarea id="f-what" name="what" rows="6" maxlength="8000" required placeholder="Describe the outcome. Name the app folder if it exists (apps/NAME)."></textarea>
+        <label for="f-who">Who is it for and how will they use it?</label>
+        <textarea id="f-who" name="who" rows="3" maxlength="8000"></textarea>
+        <label for="f-musts">Must-haves and must-nots</label>
+        <textarea id="f-musts" name="musts" rows="3" maxlength="8000"></textarea>
+        <div class="row">
+          <button type="submit" class="button">File job</button>
+          <a href="#" class="ghost-link">Cancel</a>
+        </div>
+        <p id="new-msg" class="error" role="alert" hidden></p>
+      </form>
+
+      <article id="view-job" hidden>
+        <div class="job-head">
+          <h2 id="job-title"></h2>
+          <a id="job-link" class="ghost-link" target="_blank" rel="noopener noreferrer">Open issue</a>
+        </div>
+        <ol id="pipeline" class="pipeline" aria-label="Job progress"></ol>
+        <div id="job-actions" class="actions"></div>
+        <p id="job-msg" role="alert" hidden></p>
+        <section id="job-pr" class="card" hidden>
+          <h3>Pull request</h3>
+          <p><a id="pr-link" target="_blank" rel="noopener noreferrer"></a> <span id="pr-state" class="chip"></span></p>
+          <ul id="runs" class="runs"></ul>
+          <p class="muted">Review the code and approve deploys in GitHub. Deploy approvals: open the run, then “Review deployments”.</p>
+        </section>
+        <section class="card">
+          <h3>Request</h3>
+          <pre id="job-body" class="text"></pre>
+        </section>
+        <section id="job-plan" class="card" hidden>
+          <h3>Latest plan</h3>
+          <pre id="plan-body" class="text"></pre>
+        </section>
+        <section class="card">
+          <h3>Activity</h3>
+          <ol id="comments" class="comments"></ol>
+        </section>
+      </article>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

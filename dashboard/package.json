@@ -1,0 +1,9 @@
+{
+  "name": "factory-dashboard",
+  "private": true,
+  "type": "module",
+  "description": "Owner-only dashboard for the agent software factory. Cloudflare Worker, no runtime dependencies.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

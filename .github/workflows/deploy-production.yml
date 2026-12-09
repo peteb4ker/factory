@@ -1,0 +1,165 @@
+# Gate 4: after a merge to main, rebuild the changed apps with no secrets,
+# then deploy them to production once the owner approves the "production"
+# environment. Deploy jobs only upload prebuilt files with a rebuilt config.
+name: Deploy production
+
+on:
+  push:
+    branches: [main]
+    paths: ["apps/**"]
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App folder name under apps/ to redeploy
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Find changed apps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      apps: ${{ steps.detect.outputs.apps }}
+      workers: ${{ steps.detect.outputs.workers }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          INPUT_APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            node .factory/scripts/list-apps.mjs --check "$INPUT_APP"
+            apps="$(node .factory/scripts/list-apps.mjs --all | jq -c --arg a "$INPUT_APP" '[.[] | select(.name == $a)]')"
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            apps="$(node .factory/scripts/list-apps.mjs --all)"
+          else
+            apps="$(node .factory/scripts/list-apps.mjs --changed "$BEFORE" "$AFTER")"
+          fi
+          workers="$(echo "$apps" | jq -c '[.[] | select(.deploy == "worker") | .name]')"
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+          echo "workers=$workers" >> "$GITHUB_OUTPUT"
+          echo "changed: $apps; deployable: $workers"
+
+  build:
+    name: Build ${{ matrix.app.name }}
+    needs: detect
+    if: needs.detect.outputs.apps != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        app: ${{ fromJSON(needs.detect.outputs.apps) }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            nodejs.org:443
+            raw.githubusercontent.com:443
+            registry.npmjs.org:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm ci --prefix .factory/deploy --ignore-scripts --no-audit --no-fund
+      - name: Build, test and bundle
+        env:
+          APP: ${{ matrix.app.name }}
+          WRANGLER_SEND_METRICS: "false"
+        run: bash .factory/scripts/build-app.sh "$APP"
+      - if: matrix.app.deploy == 'worker'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-${{ matrix.app.name }}
+          path: .factory-out/${{ matrix.app.name }}
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy ${{ matrix.app }}
+    needs: [detect, build]
+    if: needs.detect.outputs.workers != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        app: ${{ fromJSON(needs.detect.outputs.workers) }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            registry.npmjs.org:443
+            api.cloudflare.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix .factory/deploy --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-${{ matrix.app }}
+          path: ${{ runner.temp }}/artifact
+      - name: Validate artifact and rebuild config
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          node .factory/scripts/prepare-deploy.mjs --artifact "$RUNNER_TEMP/artifact" --app "$APP" \
+            --target production --out "$RUNNER_TEMP/deploy"
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          wrangler="$GITHUB_WORKSPACE/.factory/deploy/node_modules/.bin/wrangler"
+          cd "$RUNNER_TEMP/deploy"
+          "$wrangler" deploy --config wrangler.json 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+          url="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1 || true)"
+          echo "### Deployed $APP to production" >> "$GITHUB_STEP_SUMMARY"
+          echo "${url:-See the log for the URL.}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Roll back in Cloudflare: Workers & Pages > app-$APP > Deployments." >> "$GITHUB_STEP_SUMMARY"

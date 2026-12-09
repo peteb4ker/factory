@@ -4,7 +4,7 @@
 #   gate  - checks the trigger came from the owner on an owner-authored issue
 #   plan  - runs the agent with read-only tools; holds the Claude token; cannot write to GitHub
 #   post  - posts the plan; holds a GitHub token; never runs the agent
-name: Factory · plan
+name: Factory plan
 
 on:
   issues:

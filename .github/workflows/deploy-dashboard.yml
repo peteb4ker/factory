@@ -1,0 +1,84 @@
+# Deploy the dashboard Worker after the owner approves the "dashboard"
+# environment. The dashboard is owner-written code (the agent cannot change
+# anything outside apps/), so it is bundled directly from main.
+name: Deploy dashboard
+
+on:
+  push:
+    branches: [main]
+    paths: ["dashboard/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-dashboard
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test dashboard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            nodejs.org:443
+            raw.githubusercontent.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: node --test dashboard/test/*.test.mjs
+
+  deploy:
+    name: Deploy dashboard
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: dashboard
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            registry.npmjs.org:443
+            api.cloudflare.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix .factory/deploy --ignore-scripts --no-audit --no-fund
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          wrangler="$GITHUB_WORKSPACE/.factory/deploy/node_modules/.bin/wrangler"
+          "$wrangler" deploy --config dashboard/wrangler.json \
+            --var "OWNER:$OWNER" --var "REPO:$REPO" 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+          url="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1 || true)"
+          {
+            echo "### Dashboard deployed"
+            echo "${url:-See the log for the URL.}"
+            echo
+            echo "First deploy? Follow SOP-001 section 9.2 and 9.3 to create the GitHub App and set"
+            echo "GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and SESSION_KEY as Worker secrets."
+          } >> "$GITHUB_STEP_SUMMARY"

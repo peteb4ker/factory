@@ -94,7 +94,7 @@ def on_page(canv, doc):
     canv.saveState()
     canv.setFont("Sans", 8.5)
     canv.setFillColor(MUTE)
-    canv.drawString(0.9 * inch, 0.55 * inch, "SOP-001  Agent Software Factory: setup and operation  |  Draft 0.9  |  2026-12-09")
+    canv.drawString(0.9 * inch, 0.55 * inch, "SOP-001  Agent Software Factory: setup and operation  |  Version 1.0  |  2026-12-09")
     canv.drawRightString(letter[0] - 0.9 * inch, 0.55 * inch, f"Page {doc.page}")
     canv.setStrokeColor(COB)
     canv.setLineWidth(3)
@@ -109,8 +109,8 @@ S.append(table([
     ["Document", "Details"],
     ["Repository", "github.com/peteb4ker/factory"],
     ["Owner", "Repository owner (sole operator and approver)"],
-    ["Version", "Draft 0.9, 2026-12-09. This version matches the design in pull request #1. Names of workflows marked "
-                "<i>(arrives with the factory PR)</i> exist once that PR is merged into <b>main</b>."],
+    ["Version", "1.0, 2026-12-09. Matches pull request #1. Steps marked <i>(after the factory PR is merged)</i> need that "
+                "pull request merged into <b>main</b> first."],
     ["Time needed", "About 60 minutes for first-time setup (sections 5 to 9). About 10 minutes of your attention per job after that."],
 ], [0.22, 0.78]))
 S.append(Spacer(1, 10))
@@ -262,10 +262,10 @@ S.append(table([
 ], [0.37, 0.23, 0.40]))
 
 S.append(P("9. Procedure D: the dashboard", h2))
-S.append(Paragraph("Do this section after pull request #1 (with the dashboard) is merged into main.", note))
+S.append(Paragraph("Do this section after pull request #1 is merged into main.", note))
 S.append(P("9.1 Deploy the dashboard once", h3))
 S.append(steps([
-    "Go to <b>Actions &gt; Deploy dashboard</b> <i>(arrives with the factory PR)</i> and click <b>Run workflow</b>.",
+    "Go to <b>Actions &gt; Deploy dashboard</b> <i>(after the factory PR is merged)</i> and click <b>Run workflow</b>.",
     "When the run pauses, click <b>Review deployments</b>, tick <b>dashboard</b>, and approve.",
     f"Note the URL from the run summary: {C('https://factory-dashboard.SUBDOMAIN.workers.dev')}.",
 ]))
@@ -276,8 +276,8 @@ S.append(steps([
     f"Callback URL: the dashboard URL followed by {C('/auth/callback')}. Tick <b>Expire user authorization tokens</b>. "
     "Leave <b>Request user authorization during installation</b> and <b>Enable Device Flow</b> unticked.",
     "Webhook: untick <b>Active</b>.",
-    "Repository permissions: <b>Issues</b> Read and write, <b>Pull requests</b> Read and write, <b>Contents</b> Read-only, "
-    "<b>Actions</b> Read-only. Everything else: No access. Account permissions: none.",
+    "Repository permissions: <b>Issues</b> Read and write, <b>Pull requests</b> Read and write, <b>Actions</b> Read-only "
+    "(Metadata Read-only is added automatically). Everything else: No access. Account permissions: none.",
     "Where can this app be installed: <b>Only on this account</b>. Click <b>Create GitHub App</b>.",
     "Copy the <b>Client ID</b>. Click <b>Generate a new client secret</b> and copy it to your password manager.",
     f"Click <b>Install App</b>, choose <b>Only select repositories</b>, and select {C('factory')}.",
@@ -297,7 +297,7 @@ S.append(checks([
 
 S.append(P("10. Procedure E: switch on and smoke test", h2))
 S.append(steps([
-    "Go to <b>Actions &gt; Factory setup</b> <i>(arrives with the factory PR)</i> and run it once. It creates the factory's labels.",
+    "Go to <b>Actions &gt; Factory setup</b> <i>(after the factory PR is merged)</i> and run it once. It creates the factory's labels.",
     f"Set the variable {C('FACTORY_ENABLED')} to {C('true')}.",
     "File a small first job, for example: <i>\"Change the hello app greeting to Good morning.\"</i> Follow section 11 to the end.",
     f"After that job's first CI run, edit the {C('protect-main')} ruleset and add {C('CI result')} as a required status check.",
