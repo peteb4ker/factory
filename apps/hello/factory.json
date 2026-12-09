@@ -1,0 +1,6 @@
+{
+  "name": "hello",
+  "description": "Example app: a Cloudflare Worker with static assets and a JSON API. Safe to delete once the pipeline is proven.",
+  "runtime": "node",
+  "deploy": "worker"
+}

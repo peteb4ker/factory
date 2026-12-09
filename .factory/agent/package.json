@@ -1,0 +1,8 @@
+{
+  "name": "factory-agent-runtime",
+  "private": true,
+  "description": "Pinned Claude Code CLI used by the factory agent workflows. Installed with npm ci from the lockfile.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  }
+}
