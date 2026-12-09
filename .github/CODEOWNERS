@@ -1,0 +1,7 @@
+# Every path is owned by the repository owner. The factory's own machinery is
+# listed explicitly so changes to it are always flagged for owner review.
+*                 @peteb4ker
+/.github/         @peteb4ker
+/.factory/        @peteb4ker
+/dashboard/       @peteb4ker
+/CLAUDE.md        @peteb4ker

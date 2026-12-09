@@ -1,0 +1,39 @@
+# One-time (and safe to re-run): create or update the factory's labels.
+name: Factory setup
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  labels:
+    name: Create labels
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          while IFS='|' read -r name color desc; do
+            gh label create "$name" --color "$color" --description "$desc" --force
+          done <<'LABELS'
+          factory:job|1240e0|A job for the agent software factory
+          factory:planning|c5def5|Plan agent is working
+          factory:plan-ready|fbca04|Plan posted; waiting for the owner
+          factory:approved|0e8a16|Owner approved the plan (Gate 1); starts the build
+          factory:building|c5def5|Build agent is working
+          factory:in-review|fbca04|Pull request open for the owner's review
+          factory:failed|b60205|A factory step failed; see the linked run
+          LABELS

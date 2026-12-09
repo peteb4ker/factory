@@ -1,0 +1,141 @@
+# Build and test every app with NO secrets present. This is the only place
+# agent-written code runs outside the agent job. Deployable apps are bundled
+# here and uploaded as artifacts; deploy jobs only upload those files.
+#
+# Runs on pushes to any branch except main (your own branches, Dependabot) and
+# on workflow_dispatch, which the factory uses after it pushes a job branch
+# (pushes made with the workflow token don't trigger workflows by themselves).
+name: CI
+
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  factory:
+    name: Factory checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      apps: ${{ steps.apps.outputs.apps }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            nodejs.org:443
+            raw.githubusercontent.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Factory script tests
+        run: node --test .factory/tests/*.test.mjs
+      - name: Dashboard tests
+        run: node --test dashboard/test/*.test.mjs
+      - name: Validate apps
+        id: apps
+        run: |
+          set -euo pipefail
+          apps="$(node .factory/scripts/list-apps.mjs --all)"
+          echo "$apps" | jq .
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+
+  app:
+    name: App ${{ matrix.app.name }}
+    needs: factory
+    if: needs.factory.outputs.apps != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.factory.outputs.apps) }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            nodejs.org:443
+            raw.githubusercontent.com:443
+            registry.npmjs.org:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install pinned build tooling
+        run: npm ci --prefix .factory/deploy --ignore-scripts --no-audit --no-fund
+      - name: Build, test and bundle
+        env:
+          APP: ${{ matrix.app.name }}
+          WRANGLER_SEND_METRICS: "false"
+        run: bash .factory/scripts/build-app.sh "$APP"
+      - name: Upload deployable bundle
+        if: matrix.app.deploy == 'worker'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-${{ matrix.app.name }}
+          path: .factory-out/${{ matrix.app.name }}
+          retention-days: 7
+          if-no-files-found: error
+
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          base-ref: ${{ github.event.repository.default_branch }}
+          head-ref: ${{ github.sha }}
+          fail-on-severity: moderate
+
+  result:
+    # Add "CI result" as the required status check in the main ruleset.
+    name: CI result
+    needs: [factory, app, dependency-review]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - env:
+          FACTORY: ${{ needs.factory.result }}
+          APP: ${{ needs.app.result }}
+          DEPS: ${{ needs.dependency-review.result }}
+        run: |
+          echo "factory=$FACTORY app=$APP dependency-review=$DEPS"
+          [ "$FACTORY" = "success" ] || exit 1
+          [ "$DEPS" = "success" ] || exit 1
+          [ "$APP" = "success" ] || [ "$APP" = "skipped" ] || exit 1

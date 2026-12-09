@@ -1,0 +1,132 @@
+# Gate 2: deploy a pull request's CI build to a separate preview Worker
+# (app-NAME-preview) after the owner approves the "preview" environment.
+#
+# The artifact comes from a CI run of pull-request code and is treated as
+# untrusted data: it is validated, its config is rebuilt by
+# prepare-deploy.mjs, and nothing from it is executed. Tooling comes from the
+# default branch. Previews never receive production bindings.
+name: Deploy preview
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Find pull request
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch != github.event.repository.default_branch &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+      apps: ${{ steps.find.outputs.apps }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # Only open PRs from this repo, at exactly the commit CI built, opened
+          # by the owner or by the factory. Dependabot and others get no preview.
+          pr="$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$BRANCH" \
+                | jq -r --arg sha "$HEAD_SHA" --arg owner "$OWNER" \
+                  '[.[] | select(.head.sha == $sha and (.user.login == $owner or .user.login == "github-actions[bot]"))][0].number // empty')"
+          apps="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" \
+                  --jq '[.artifacts[].name | select(test("^app-[a-z][a-z0-9-]{1,30}$")) | sub("^app-"; "")]')"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+          echo "pull request: ${pr:-none}; deployable apps: $apps"
+
+  deploy:
+    name: Preview ${{ matrix.app }}
+    needs: prepare
+    if: needs.prepare.outputs.pr != '' && needs.prepare.outputs.apps != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: preview
+    concurrency:
+      group: preview-${{ matrix.app }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.prepare.outputs.apps) }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            registry.npmjs.org:443
+            api.cloudflare.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+      - name: Check out trusted tooling from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Install pinned Wrangler
+        run: npm ci --prefix .factory/deploy --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-${{ matrix.app }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/artifact
+      - name: Validate artifact and rebuild config
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          node .factory/scripts/prepare-deploy.mjs --artifact "$RUNNER_TEMP/artifact" --app "$APP" \
+            --target preview --out "$RUNNER_TEMP/deploy"
+      - name: Deploy preview Worker
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          wrangler="$GITHUB_WORKSPACE/.factory/deploy/node_modules/.bin/wrangler"
+          cd "$RUNNER_TEMP/deploy"
+          "$wrangler" deploy --config wrangler.json 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+          url="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1 || true)"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - name: Post preview link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          APP: ${{ matrix.app }}
+          URL: ${{ steps.deploy.outputs.url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh pr comment "$PR" --body "Preview of **$APP** at \`${SHA:0:7}\`: ${URL:-see the deploy log}. Previews use preview settings only and never production data."

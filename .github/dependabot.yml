@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directories:
+      - /.factory/agent
+      - /.factory/deploy
+    schedule:
+      interval: weekly
+    # Give new releases a week before adopting them.
+    cooldown:
+      default-days: 7

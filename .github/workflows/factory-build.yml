@@ -1,0 +1,391 @@
+# Stage 2: build an approved plan, or revise an open factory pull request.
+#
+# Trust model:
+#   gate    - checks the trigger came from the owner; resolves the job, branch and mode
+#   agent   - runs the agent; holds the Claude token; read-only GitHub token; network locked,
+#             sudo and containers removed, commands sandboxed; produces a patch artifact
+#   publish - never runs the agent or app code; re-validates the patch on a fresh checkout,
+#             then pushes the branch and opens or updates the pull request
+#
+# Triggers:
+#   label "factory:approved" added by the owner to a job issue whose plan is ready  -> build
+#   comment starting "/revise" by the owner on an open factory pull request          -> revise
+name: Factory build
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Check trigger
+    if: >-
+      vars.FACTORY_ENABLED == 'true' &&
+      github.event.sender.type == 'User' &&
+      github.event.sender.login == github.repository_owner &&
+      (
+        (
+          github.event_name == 'issues' &&
+          github.event.label.name == 'factory:approved' &&
+          github.event.issue.state == 'open' &&
+          github.event.issue.user.login == github.repository_owner &&
+          contains(github.event.issue.labels.*.name, 'factory:job') &&
+          contains(github.event.issue.labels.*.name, 'factory:plan-ready')
+        ) || (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          github.event.issue.state == 'open' &&
+          github.event.comment.user.login == github.repository_owner &&
+          startsWith(github.event.comment.body, '/revise')
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: factory-build-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      issue: ${{ steps.resolve.outputs.issue }}
+      pr: ${{ steps.resolve.outputs.pr }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+      - name: Resolve job
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.issue.number }}
+          OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "issues" ]; then
+            issue="$NUMBER"
+            sha="$(gh api "repos/$GH_REPO/git/ref/heads/$DEFAULT_BRANCH" --jq .object.sha)"
+            {
+              echo "mode=build"; echo "issue=$issue"; echo "pr="
+              echo "branch=factory/issue-$issue"; echo "base_ref=$DEFAULT_BRANCH"; echo "base_sha=$sha"
+            } >> "$GITHUB_OUTPUT"
+            gh issue edit "$issue" --add-label "factory:building" --remove-label "factory:plan-ready" --remove-label "factory:failed"
+          else
+            pr="$NUMBER"
+            gh api "repos/$GH_REPO/pulls/$pr" > "$RUNNER_TEMP/pr.json"
+            branch="$(jq -r .head.ref "$RUNNER_TEMP/pr.json")"
+            head_repo="$(jq -r .head.repo.full_name "$RUNNER_TEMP/pr.json")"
+            sha="$(jq -r .head.sha "$RUNNER_TEMP/pr.json")"
+            if [ "$head_repo" != "$GH_REPO" ] || ! [[ "$branch" =~ ^factory/issue-([0-9]+)$ ]]; then
+              echo "::error::/revise only works on factory pull requests from this repository."
+              exit 1
+            fi
+            issue="${BASH_REMATCH[1]}"
+            author="$(gh api "repos/$GH_REPO/issues/$issue" --jq .user.login)"
+            if [ "${author,,}" != "${OWNER,,}" ]; then
+              echo "::error::The job issue for this pull request is not owned by the repository owner."
+              exit 1
+            fi
+            {
+              echo "mode=revise"; echo "issue=$issue"; echo "pr=$pr"
+              echo "branch=$branch"; echo "base_ref=$branch"; echo "base_sha=$sha"
+            } >> "$GITHUB_OUTPUT"
+            gh issue edit "$issue" --add-label "factory:building" --remove-label "factory:failed"
+            gh pr comment "$pr" --body "Revising. I'll post an update here when the changes are pushed."
+          fi
+
+  agent:
+    name: Build (agent)
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: factory-build-${{ needs.gate.outputs.issue }}
+      cancel-in-progress: false
+    environment: agent
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      # Sudo is still needed briefly to install the command sandbox, so it is
+      # removed by our own step below (and verified) instead of by harden-runner.
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            registry.npmjs.org:443
+            api.anthropic.com:443
+            platform.claude.com:443
+            claude.ai:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            azure.archive.ubuntu.com:80
+            archive.ubuntu.com:80
+            security.ubuntu.com:80
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.base_sha }}
+          persist-credentials: false
+
+      - name: Install command sandbox
+        if: vars.FACTORY_AGENT_SANDBOX != 'false'
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null || ! command -v socat >/dev/null; then
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq --no-install-recommends bubblewrap socat
+          fi
+          # Ubuntu 24.04 blocks unprivileged user namespaces by default; bubblewrap needs them.
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true; then
+            echo "::error::The command sandbox does not work on this runner. Set the repository variable FACTORY_AGENT_SANDBOX=false only after reviewing why."
+            exit 1
+          fi
+
+      - name: Remove sudo and container access
+        run: |
+          set -euo pipefail
+          # Root would let agent-run code switch off the network allowlist, and the
+          # Docker socket is root in disguise. Both go before the agent starts.
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo chmod 000 /var/run/docker.sock 2>/dev/null || true
+          sudo sh -c 'grep -lsr "runner" /etc/sudoers.d | xargs -r rm -f; sed -i "/^runner[[:space:]]/d;/^%docker[[:space:]]/d" /etc/sudoers'
+          if sudo -n true 2>/dev/null; then
+            echo "::error::sudo is still available; refusing to run the agent."
+            exit 1
+          fi
+          echo "sudo removed"
+
+      - name: Gather job context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          PR: ${{ needs.gate.outputs.pr }}
+          OWNER: ${{ github.repository_owner }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/agent"
+          mkdir -p "$dir"
+          gh issue view "$ISSUE" --json number,title,body,author,labels,comments > "$dir/issue.json"
+          if [ "$MODE" = "revise" ]; then
+            gh pr view "$PR" --json number,title,body,comments,reviews > "$dir/pr.json"
+            # Strip the leading "/revise" command word; the rest is the owner's feedback.
+            printf '%s' "$COMMENT_BODY" | sed '1s#^/revise[[:space:]]*##' > "$dir/feedback.md"
+            node .factory/scripts/build-prompt.mjs --stage revise --owner "$OWNER" \
+              --issue "$dir/issue.json" --pr "$dir/pr.json" --feedback-file "$dir/feedback.md" > "$dir/prompt.md"
+          else
+            node .factory/scripts/build-prompt.mjs --stage build --owner "$OWNER" \
+              --issue "$dir/issue.json" > "$dir/prompt.md"
+          fi
+
+      # Merge the sandbox settings unless the owner switched the sandbox off,
+      # so the agent's settings always match the install step above.
+      - name: Assemble agent settings
+        env:
+          SANDBOX: ${{ vars.FACTORY_AGENT_SANDBOX }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/agent"
+          jq -s '.[0] * (if env.SANDBOX == "false" then {} else .[1] end)' \
+            .factory/claude/build.json .factory/claude/sandbox.json > "$dir/settings.json"
+          jq '{sandbox: (.sandbox.enabled // false), allow: (.permissions.allow | length), deny: (.permissions.deny | length)}' "$dir/settings.json"
+
+      - name: Run build agent
+        uses: ./.github/actions/run-agent
+        with:
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt-file: ${{ runner.temp }}/agent/prompt.md
+          tools: Read,Write,Edit,Glob,Grep,Bash
+          settings-file: ${{ runner.temp }}/agent/settings.json
+          max-turns: ${{ vars.FACTORY_MAX_TURNS_BUILD || '80' }}
+          output-dir: ${{ runner.temp }}/agent/out
+          model: ${{ vars.FACTORY_MODEL }}
+
+      - name: Collect and check the change
+        env:
+          FACTORY_PROTECTED_LITERALS: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          BRANCH: ${{ needs.gate.outputs.branch }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent/out"
+          git add -A
+          git diff --cached --binary > "$out/change.patch"
+          node .factory/scripts/check-changes.mjs "$out/change.patch"
+          node .factory/scripts/check-text.mjs "$out/result.md"
+          jq -n --arg mode "$MODE" --arg issue "$ISSUE" --arg branch "$BRANCH" --arg base "$BASE_SHA" \
+            '{mode:$mode, issue:($issue|tonumber), branch:$branch, base_sha:$base}' > "$out/meta.json"
+          git diff --cached --stat
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change
+          path: |
+            ${{ runner.temp }}/agent/out/change.patch
+            ${{ runner.temp }}/agent/out/result.md
+            ${{ runner.temp }}/agent/out/meta.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish pull request
+    needs: [gate, agent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: factory-build-${{ needs.gate.outputs.issue }}-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.base_sha }}
+          persist-credentials: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/change
+
+      - name: Apply and re-validate on a clean checkout
+        run: |
+          set -euo pipefail
+          git apply --index --whitespace=nowarn "$RUNNER_TEMP/change/change.patch"
+          node .factory/scripts/check-changes.mjs "$RUNNER_TEMP/change/change.patch"
+          node .factory/scripts/check-text.mjs "$RUNNER_TEMP/change/result.md"
+
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          BRANCH: ${{ needs.gate.outputs.branch }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^factory/issue-[0-9]+$ ]] || { echo "::error::unexpected branch name"; exit 1; }
+          title="$(gh issue view "$ISSUE" --json title --jq .title | head -c 200)"
+          git config user.name "factory[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf 'factory: %s (#%s)\n\nMode: %s\n' "$title" "$ISSUE" "$MODE" > "$RUNNER_TEMP/msg.txt"
+          git commit -q -F "$RUNNER_TEMP/msg.txt"
+          if [ "$MODE" = "build" ]; then
+            # A rebuild replaces any earlier attempt on the job branch.
+            git push --force origin "HEAD:refs/heads/$BRANCH"
+          else
+            # Revise must land on exactly the commit the agent started from.
+            git push --force-with-lease="refs/heads/$BRANCH:$BASE_SHA" origin "HEAD:refs/heads/$BRANCH"
+          fi
+
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          PR: ${{ needs.gate.outputs.pr }}
+          BRANCH: ${{ needs.gate.outputs.branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/change/result.md"
+          if [ "$MODE" = "build" ]; then
+            {
+              echo "Closes #$ISSUE"
+              echo
+              cat "$result"
+              echo
+              echo "---"
+              echo "### Owner review checklist (SOP-001, 12.2)"
+              echo "- [ ] Files changed are only under \`apps/<name>/\`"
+              echo "- [ ] New dependencies match the plan"
+              echo "- [ ] No secrets in the diff; no secret-scanning alert"
+              echo "- [ ] Tests cover the new behaviour; **CI result** is green"
+              echo "- [ ] No unescaped user input in HTML, no unexpected outbound calls"
+              echo "- [ ] The agent's security notes report nothing suspicious"
+              echo
+              echo "Comment \`/revise <feedback>\` to send it back. Built by [this run]($RUN_URL)."
+            } > "$RUNNER_TEMP/body.md"
+            title="$(gh issue view "$ISSUE" --json title --jq .title | head -c 200)"
+            existing="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$existing" ]; then
+              gh pr edit "$existing" --body-file "$RUNNER_TEMP/body.md"
+              pr="$existing"
+            else
+              url="$(gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "factory: $title" --body-file "$RUNNER_TEMP/body.md")"
+              pr="${url##*/}"
+            fi
+            gh issue comment "$ISSUE" --body "Built. Review pull request #$pr."
+          else
+            pr="$PR"
+            { echo "## Revision pushed"; echo; cat "$result"; echo; echo "([run]($RUN_URL))"; } > "$RUNNER_TEMP/body.md"
+            gh pr comment "$pr" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          gh issue edit "$ISSUE" --remove-label "factory:building" --add-label "factory:in-review"
+          # Pushes made with the workflow token don't trigger other workflows,
+          # so start CI on the branch explicitly.
+          gh workflow run ci.yml --ref "$BRANCH"
+
+  failed:
+    name: Report failure
+    needs: [gate, agent, publish]
+    if: failure() && needs.gate.outputs.issue != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue edit "$ISSUE" --remove-label "factory:building" --add-label "factory:failed"
+          gh issue comment "$ISSUE" --body "The build stopped. See the [run log]($RUN_URL). Nothing was pushed unless the log says so. Re-add \`factory:approved\` to try again, or comment \`/replan\`."

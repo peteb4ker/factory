@@ -1,0 +1,103 @@
+name: Run factory agent
+description: >-
+  Install the lockfile-pinned Claude Code CLI and run it headless in restricted
+  mode with an explicit tool list, deny-by-default permissions, no MCP servers,
+  no session persistence, credentials scrubbed from subprocesses, and a turn cap.
+  Writes result.json and result.md to the output directory.
+
+inputs:
+  oauth-token:
+    description: CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`.
+    required: true
+  prompt-file:
+    description: Path to the assembled prompt (outside the workspace).
+    required: true
+  tools:
+    description: Comma-separated built-in tools to make available.
+    required: true
+  settings-file:
+    description: Claude Code settings JSON (permissions, sandbox).
+    required: true
+  max-turns:
+    description: Maximum agent turns.
+    required: true
+  output-dir:
+    description: Directory for result.json and result.md (outside the workspace).
+    required: true
+  model:
+    description: Optional model alias or ID. Empty uses the plan's default.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Claude Code CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Lifecycle scripts off for the whole tree; then run only the CLI's own
+        # postinstall, which copies the platform binary that npm already
+        # verified against the lockfile's integrity hash.
+        npm ci --prefix .factory/agent --ignore-scripts --no-audit --no-fund
+        (cd .factory/agent/node_modules/@anthropic-ai/claude-code && node install.cjs)
+        .factory/agent/node_modules/.bin/claude --version
+
+    - name: Run agent
+      shell: bash
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.oauth-token }}
+        PROMPT_FILE: ${{ inputs.prompt-file }}
+        TOOLS: ${{ inputs.tools }}
+        SETTINGS_FILE: ${{ inputs.settings-file }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        OUT_DIR: ${{ inputs.output-dir }}
+        MODEL: ${{ inputs.model }}
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        DISABLE_TELEMETRY: "1"
+        DISABLE_ERROR_REPORTING: "1"
+        DISABLE_AUTOUPDATER: "1"
+        npm_config_ignore_scripts: "true"
+        npm_config_audit: "false"
+        npm_config_fund: "false"
+      run: |
+        set -euo pipefail
+        [[ "$MAX_TURNS" =~ ^[0-9]{1,3}$ ]] || { echo "::error::max-turns must be a number"; exit 1; }
+        mkdir -p "$OUT_DIR"
+        model_args=()
+        if [ -n "$MODEL" ]; then
+          [[ "$MODEL" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "::error::invalid model name"; exit 1; }
+          model_args=(--model "$MODEL")
+        fi
+        # Remove every other credential the runner might expose before the
+        # agent starts. The OAuth token is the only secret it receives, and
+        # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB strips it from the agent's commands.
+        set +e
+        env -u ANTHROPIC_API_KEY -u GITHUB_TOKEN -u GH_TOKEN \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+          .factory/agent/node_modules/.bin/claude -p \
+            --restricted \
+            --strict-mcp-config \
+            --tools "$TOOLS" \
+            --permission-mode dontAsk \
+            --permission-prompts none \
+            --no-session-persistence \
+            --max-turns "$MAX_TURNS" \
+            --settings "$SETTINGS_FILE" \
+            --append-system-prompt-file .factory/prompts/system.md \
+            --output-format json \
+            "${model_args[@]}" \
+            < "$PROMPT_FILE" > "$OUT_DIR/result.json"
+        status=$?
+        set -e
+        if ! jq -e . "$OUT_DIR/result.json" >/dev/null 2>&1; then
+          echo "::error::The agent did not produce a result (exit $status)."
+          exit 1
+        fi
+        jq '{subtype, is_error, num_turns, duration_ms, permission_denials: (.permission_denials | length)}' "$OUT_DIR/result.json"
+        jq -r '.result // ""' "$OUT_DIR/result.json" > "$OUT_DIR/result.md"
+        if [ "$status" -ne 0 ] || ! jq -e '.is_error == false and .subtype == "success"' "$OUT_DIR/result.json" >/dev/null; then
+          echo "::error::The agent run did not finish successfully ($(jq -r .subtype "$OUT_DIR/result.json"))."
+          exit 1
+        fi

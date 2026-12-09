@@ -1,0 +1,8 @@
+{
+  "name": "factory-deploy-tooling",
+  "private": true,
+  "description": "Pinned Wrangler used by CI (bundling) and deploy jobs. Installed with npm ci from the lockfile; never from an app's own package.json.",
+  "dependencies": {
+    "wrangler": "4.172.1"
+  }
+}
